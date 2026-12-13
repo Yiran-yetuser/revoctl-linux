@@ -13,6 +13,9 @@ from .protocol import (
 LINK_WARNING = "请确认电脑空闲、没有任务依赖外接水冷，并知悉蓝牙断开可能中断水冷循环。"
 
 
+UNCERTAIN = "连接归属或状态不明确，已释放本程序会话，未请求断开设备；实际连接状态未知。"
+
+
 @dataclass(frozen=True)
 class Status:
     version: str | None = None
@@ -51,8 +54,11 @@ class Controller:
         self._invalid = False
         self._inbox = deque()
         self._generation = 0
+        self.retired = False
 
     def scan(self):
+        if self.retired:
+            raise Refused("本次蓝牙会话已释放，请重新打开面板。")
         if self.current:
             raise Refused("请先断开当前连接。")
         self.found = []
@@ -81,51 +87,99 @@ class Controller:
         if len(matching) != 1:
             raise Refused("未找到唯一对应的设备，请重新扫描并核对编号。")
         item = matching[0]
-        if check_identity(self.io.objects(), item).get("Connected"):
-            raise Refused("设备已有蓝牙连接。为避免争用，请先退出其他控制程序。")
-        self.io.action(item.path, DEVICE, "Connect")
-        self.current = item
+        state = self.io.objects()
+        if check_identity(state, item).get("Connected") is not False or self._busy(state, item):
+            raise Refused("设备已有连接或状态不明确，不接管设备。")
         self._bad_frame = False
         self._meter_size = None
         self._light_error = None
         self._invalid = False
-        try:
-            until = time.monotonic() + 8
-            while True:
-                state = self.io.objects()
-                d = check_identity(state, item)
-                if d.get("Connected") and d.get("ServicesResolved"):
-                    break
-                if time.monotonic() >= until:
-                    raise Refused("等待蓝牙服务超时，请检查水冷供电。")
-                self.io.poll(0.1)
-            self.ports = endpoints(state, item)
-            if state[self.ports.rx][CHAR].get("Notifying"):
-                raise Refused("已有程序在监听水冷通知，无法独占连接。")
-        except BaseException:
-            self.disconnect()
-            raise
-        return item
-
-    def _watch(self):
-        if self._notifying:
-            return
         generation = self._generation
 
         def lost():
             if generation == self._generation:
                 self._invalid = True
 
+        def notifying(enabled):
+            if enabled is not self._notifying:
+                lost()
+
         def receive(data):
-            if generation == self._generation:
+            if generation == self._generation and self._notifying:
                 if len(self._inbox) >= 64:
                     lost()
                 else:
                     self._inbox.append(data)
 
-        self.io.listen(self.current.path, self.ports.rx, receive, lost)
-        self.io.action(self.ports.rx, CHAR, "StartNotify")
-        self._notifying = True
+        try:
+            self.io.watch_link(item.path, lost)
+            state = self.io.objects()
+            self.io.poll(0)
+            if (self._invalid or check_identity(state, item).get("Connected") is not False
+                    or self._busy(state, item)):
+                raise Refused("连接前设备状态已变化。")
+            self.io.action(item.path, DEVICE, "Connect")
+            until = time.monotonic() + 8
+            while True:
+                self.io.poll(0)
+                state = self.io.objects()
+                d = check_identity(state, item)
+                if self._invalid or d.get("Connected") is not True:
+                    raise Refused("连接已变化。")
+                if d.get("ServicesResolved") is True:
+                    break
+                if time.monotonic() >= until:
+                    raise Refused("等待蓝牙服务超时。")
+                self.io.poll(0.1)
+            self.current, self.ports = item, endpoints(state, item)
+            if state[self.ports.rx][CHAR].get("Notifying") is not False or self._busy(state, item):
+                raise Refused("水冷通知已被占用或状态不明确。")
+            self.io.listen(self.ports.rx, receive, notifying, lost)
+            self._verify_link()
+        except BaseException as error:
+            # Connect errors/timeouts and failed qualification convey no right
+            # to tear down a device-wide ACL, even if Connect had returned.
+            self._retire()
+            if isinstance(error, (Refused, TimeoutError)):
+                reason = str(error) if isinstance(error, Refused) else "连接超时。"
+                raise Refused(reason + UNCERTAIN) from None
+            raise
+        return item
+
+    @staticmethod
+    def _busy(state, item, own_rx=None):
+        for path, obj in state.items():
+            if not path.startswith(item.path + "/"):
+                continue
+            ch = obj.get(CHAR, {})
+            if (ch.get("NotifyAcquired") or ch.get("WriteAcquired")
+                    or (ch.get("Notifying") and path != own_rx)):
+                return True
+        return False
+
+    def _watch(self):
+        if not self._notifying:
+            try:
+                self.io.action(self.ports.rx, CHAR, "StartNotify")
+            except BaseException:
+                self._invalid = True
+                raise
+            self._notifying = True
+
+    def _verify_link(self):
+        try:
+            self.io.poll(0)
+            state = self.io.objects()
+            self.io.poll(0)
+            d = check_identity(state, self.current)
+            if (self._invalid or d.get("Connected") is not True or d.get("ServicesResolved") is not True
+                    or endpoints(state, self.current) != self.ports
+                    or state[self.ports.rx][CHAR].get("Notifying") is not self._notifying
+                    or self._busy(state, self.current, self.ports.rx if self._notifying else None)):
+                raise Refused("链路、特征或通知状态已变化，请重新扫描。")
+        except BaseException:
+            self._invalid = True
+            raise
 
     def _check(self):
         if not self.current or not self.ports:
@@ -134,11 +188,7 @@ class Controller:
             raise Refused(self._light_error)
         if self._bad_frame:
             raise Refused("响应格式不匹配，已锁定本次连接。")
-        self.io.poll(0)
-        state = self.io.objects()
-        if (self._invalid or endpoints(state, self.current) != self.ports
-                or bool(state[self.ports.rx][CHAR].get("Notifying")) != self._notifying):
-            raise Refused("蓝牙链路或特征已变化，请断开后重新扫描。")
+        self._verify_link()
 
     def _bind_meter_size(self, size):
         # A push can precede the firmware. Require every positive frame on
@@ -275,28 +325,46 @@ class Controller:
             return self._send_steps(mk2_light_sequence(mode, color))
         return self._send_steps((base,))
 
-    def disconnect(self):
-        current, ports = self.current, self.ports
+    def _forget(self):
         self._generation += 1
         self.current, self.ports = None, None
         self.status = Status()
+        self._notifying = False
         self._inbox.clear()
         self.io.unlisten()
-        was_notifying, self._notifying = self._notifying, False
-        if current is None or self._invalid:
-            return
-        # Never send an output-off command, clear pairing or adopt another link.
-        state = self.io.objects()
-        if not check_identity(state, current).get("Connected"):
-            return
+
+    def _retire(self):
+        if not self.retired:
+            self.retired = True
+            self.found = []
+            self._forget()
+            self.io.close()
+
+    def disconnect(self):
+        if not self.current:
+            return None
         try:
-            if was_notifying and ports and ports.rx in state:
-                self.io.action(ports.rx, CHAR, "StopNotify")
-        finally:
-            self.io.action(current.path, DEVICE, "Disconnect")
+            self._verify_link()
+            if self._notifying:
+                # StopNotify drops our subscription only. If Notifying stays
+                # true, another client may still be listening on this link.
+                self.io.action(self.ports.rx, CHAR, "StopNotify")
+                self._notifying = False
+                self._verify_link()
+        except (Refused, TimeoutError):
+            self._retire()
+            return UNCERTAIN
+        # BlueZ has no atomic ownership guarantee. Never retry Disconnect.
+        try:
+            self.io.action(self.current.path, DEVICE, "Disconnect")
+        except (Refused, TimeoutError):
+            self._retire()
+            return "断开请求未获确认，实际连接状态未知。"
+        self._forget()
+        return None
 
     def close(self):
         try:
-            self.disconnect()
+            return self.disconnect()
         finally:
-            self.io.close()
+            self._retire()

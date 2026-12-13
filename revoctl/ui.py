@@ -267,18 +267,21 @@ class Panel:
             self.refresh()
 
         def work():
-            if self.session is None:
+            if self.session is None or self.session.retired:
                 self.session = self.make_controller()
             try:
                 return task(self.session)
-            except Exception:
+            except Exception as error:
                 if release_sender_on_error:
                     # A timed-out start or failed stop can leave our discovery
                     # registered. Retire this private sender, not the adapter.
                     failed, self.session = self.session, None
                     failed.close()
                 else:
-                    self.session.disconnect()
+                    warning = self.session.disconnect()
+                    if warning:
+                        note = str(error) if isinstance(error, Refused) else "蓝牙操作失败。"
+                        raise Refused(note + warning) from None
                 raise
 
         def deliver(future):
@@ -286,6 +289,9 @@ class Panel:
             self.busy = self.connecting = False
             if self.closing:
                 return False
+            if self.session and self.session.retired:
+                self.devices = ()
+                self.picker.set_model(Gtk.StringList.new(["请重新扫描"]))
             try:
                 value = future.result()
             except Exception as error:
@@ -321,9 +327,12 @@ class Panel:
         if self.busy or self.dialog or self.closing:
             return
         if self.device:
-            def detached(_):
+            def detached(warning):
                 self.device, self.state = None, Status()
-                self.say("已断开。请确认水冷实际运行状态。" if not self.demo else "模拟设备已断开。")
+                if warning:
+                    self.say(warning, True)
+                else:
+                    self.say("已断开。请确认水冷实际运行状态。" if not self.demo else "模拟设备已断开。")
 
             def disconnect():
                 self.submit(lambda link: link.disconnect(), detached, "正在断开…")
@@ -437,10 +446,28 @@ class Panel:
 
         def finish():
             if self.session:
-                self.session.close()
+                return self.session.close()
+
+        def finished(future):
+            try:
+                warning = future.result()
+            except Exception:
+                warning = "退出时未确认蓝牙连接状态，请核对实物。"
+            if warning:
+                notice = Gtk.MessageDialog(transient_for=self.window, modal=True,
+                                           text=warning, buttons=Gtk.ButtonsType.CLOSE)
+                def dismissed(dialog, response):
+                    dialog.destroy()
+                    self.window.destroy()
+
+                notice.connect("response", dismissed)
+                notice.present()
+            else:
+                self.window.destroy()
+            return False
 
         self.worker.submit(finish).add_done_callback(
-            lambda _: GLib.idle_add(self.window.destroy))
+            lambda future: GLib.idle_add(finished, future))
         self.worker.shutdown(wait=False)
 
 

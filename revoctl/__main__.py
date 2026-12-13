@@ -85,7 +85,9 @@ def cli(args):
         if not state.controls_ready:
             print("未获得正常流量查询应答，风扇和主灯控制已锁定。")
     finally:
-        session.close()
+        warning = session.close()
+        if warning:
+            print(f"提示：{warning}", file=sys.stderr)
 
 
 def main(argv=None):

@@ -62,29 +62,43 @@ class BlueZ:
         params = variant("(aya{sv})", (payload, {"type": variant("s", "request")}))
         self._call(path, CHAR, "WriteValue", params)
 
-    def listen(self, device, rx, receive, lost):
-        def changed(bus, sender, path, interface, signal, params):
-            kind, updates, invalid = params.unpack()
-            if kind == DEVICE:
-                if (updates.get("Connected") is False or updates.get("ServicesResolved") is False
-                        or {"Connected", "ServicesResolved", "Name"}.intersection(invalid)):
-                    lost()
-            if kind == CHAR:
-                if updates.get("Notifying") is False:
-                    lost()
-                if "Value" in updates:
-                    receive(bytes(updates["Value"]))
-
+    def _observe(self, sender, interface, member, path, arg, callback):
         self.context.push_thread_default()
         try:
-            for path, iface in ((device, DEVICE), (rx, CHAR)):
-                token = self.bus.signal_subscribe(
-                    BLUEZ, PROPERTIES, "PropertiesChanged", path, iface,
-                    self.gio.DBusSignalFlags.NONE, changed,
-                )
-                self.subscriptions.append(token)
+            self.subscriptions.append(self.bus.signal_subscribe(
+                sender, interface, member, path, arg, self.gio.DBusSignalFlags.NONE, callback))
         finally:
             self.context.pop_thread_default()
+
+    def watch_link(self, device, lost):
+        # Local D-Bus subscriptions only. No StartNotify or attribute access.
+        def changed(bus, sender, path, interface, signal, params):
+            _, updates, invalid = params.unpack()
+            if (updates.get("Connected") is False or updates.get("ServicesResolved") is False
+                    or {"Connected", "ServicesResolved", "Name"}.intersection(invalid)):
+                lost()
+
+        def removed(bus, sender, path, interface, signal, params):
+            target, _ = params.unpack()
+            if target == device or target.startswith(device + "/"):
+                lost()
+
+        self._observe(BLUEZ, PROPERTIES, "PropertiesChanged", device, DEVICE, changed)
+        self._observe(BLUEZ, MANAGER, "InterfacesRemoved", "/", None, removed)
+        self._observe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                      "/org/freedesktop/DBus", BLUEZ, lambda *_: lost())
+
+    def listen(self, rx, receive, notifying, lost):
+        def changed(bus, sender, path, interface, signal, params):
+            _, updates, invalid = params.unpack()
+            if "Notifying" in invalid or updates.get("NotifyAcquired"):
+                lost()
+            if "Notifying" in updates:
+                notifying(updates["Notifying"])
+            if "Value" in updates:
+                receive(bytes(updates["Value"]))
+
+        self._observe(BLUEZ, PROPERTIES, "PropertiesChanged", rx, CHAR, changed)
 
     def unlisten(self):
         for token in self.subscriptions:

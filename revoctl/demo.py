@@ -15,7 +15,7 @@ class Demo:
         self.tree = {self.adapter: {ADAPTER: {"Powered": True}}}
         self.writes = []
         self.actions = []
-        self.receive = self.lost = None
+        self.receive = self.notifying = self.lost = None
         self.versions = {}
         self.meter = b"\xfe\x32\x00\x02\x00\x00\x00\xef"
         self.add("Mk1", "CoolingSystem LCT21001", "1.0.1.7")
@@ -56,11 +56,14 @@ class Demo:
         elif data == METER_QUERY and self.meter is not None:
             self.receive(self.meter)
 
-    def listen(self, device, rx, receive, lost):
-        self.receive, self.lost = receive, lost
+    def watch_link(self, device, lost):
+        self.lost = lost
+
+    def listen(self, rx, receive, notifying, lost):
+        self.receive, self.notifying = receive, notifying
 
     def unlisten(self):
-        self.receive = self.lost = None
+        self.receive = self.notifying = self.lost = None
 
     def poll(self, seconds):
         pass

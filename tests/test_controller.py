@@ -139,6 +139,8 @@ class Session(unittest.TestCase):
             (self.rx, "Notifying", True),
         ]:
             self.io.tree = deepcopy(original)
+            self.c = Controller(self.io, scan_seconds=0, reply_seconds=0)
+            self.c.scan()
             self.io.tree[path][SERVICE if path == self.svc else CHAR][key] = value
             with self.subTest(path=path, key=key), self.assertRaises(Refused):
                 self.connect()
@@ -172,7 +174,7 @@ class Session(unittest.TestCase):
             self.connect()
             with self.assertRaises(Refused):
                 self.c.fan(80, confirmed=True)
-            self.c.close()
+            self.c.disconnect()
         self.assertEqual(self.io.writes, [b"sw", b"sw"])
 
     def test_meter_required_for_fan(self):

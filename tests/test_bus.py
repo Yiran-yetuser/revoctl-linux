@@ -39,7 +39,10 @@ class PrivateBus(unittest.TestCase):
     def test_status_with_early_mk2_notification(self):
         self.run_transport(compact_veto=True)
 
-    def run_transport(self, *, compact_veto):
+    def test_late_listener_survives_failed_connection_qualification(self):
+        self.run_transport(compact_veto=False, late_listener=True)
+
+    def run_transport(self, *, compact_veto, late_listener=False):
         address, private, owner = self.make_bus()
         import dbus
         import dbus.service
@@ -88,6 +91,8 @@ class PrivateBus(unittest.TestCase):
             def Connect(self):
                 actions.append("connect")
                 state[device][DEVICE].update(Connected=True, ServicesResolved=True)
+                if late_listener:
+                    state[rx][CHAR]["Notifying"] = True
 
             @dbus.service.method(DEVICE)
             def Disconnect(self):
@@ -154,6 +159,21 @@ class PrivateBus(unittest.TestCase):
         key = run("scan").split()[-1]
         self.assertRegex(key, r"^[0-9a-f]{10}$")
         self.assertEqual(actions, [{"Transport": "le", "Pattern": "CoolingSystem LCT"}, "start", "stop"])
+        if late_listener:
+            refused = subprocess.run(
+                ["./revoctl-linux", "inspect", key, "--ack-idle-disconnect"],
+                cwd=Path(__file__).resolve().parents[1],
+                env=dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address),
+                text=True, capture_output=True, timeout=15)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("实际连接状态未知", refused.stderr)
+            self.assertEqual(actions[-1], "connect")
+            self.assertNotIn("disconnect", actions)
+            self.assertNotIn("unsubscribe", actions)
+            self.assertTrue(state[device][DEVICE]["Connected"])
+            self.assertTrue(state[rx][CHAR]["Notifying"])
+            self.assertEqual(received, [])
+            return
         if compact_veto:
             # Missing acknowledgement must fail before even scanning our bus.
             before = actions.copy()
