@@ -20,7 +20,8 @@ class PanelTests(unittest.TestCase):
     def visit_panel(self, factory, *, early_push):
         from revoctl.ui import Gio, GLib, Gtk, Panel
 
-        app = Gtk.Application(application_id="io.github.revoctl.Test",
+        app_id = "io.github.revoctl.TestVeto" if early_push else "io.github.revoctl.TestJourney"
+        app = Gtk.Application(application_id=app_id,
                               flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.assertTrue(app.register(None))
         panel = Panel(app, factory, True)
