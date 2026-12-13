@@ -32,7 +32,7 @@ class Compact(unittest.TestCase):
         self.io = QueryFixture()
         self.session = Controller(self.io, scan_seconds=0, reply_seconds=0)
         self.item = next(item for item in self.session.scan() if item.name == MK2)
-        self.session.connect(self.item.key)
+        self.session.connect(self.item.key, ack_idle_disconnect=True)
         self.addCleanup(self.session.close)
 
     def test_name_bound_and_exact(self):
@@ -89,7 +89,7 @@ class Compact(unittest.TestCase):
             self.assertIs(state.flow, False)
             self.assert_locked()
             self.session.disconnect()
-            self.session.connect(self.item.key)
+            self.session.connect(self.item.key, ack_idle_disconnect=True)
         self.assertEqual(self.io.writes, [VERSION_QUERY, METER_QUERY] * 3)
 
     def test_positive_push_cannot_authorize_either_control(self):
@@ -132,7 +132,7 @@ class Compact(unittest.TestCase):
                     self.session.query()
                 self.assert_locked()
                 self.session.disconnect()
-                self.session.connect(self.item.key)
+                self.session.connect(self.item.key, ack_idle_disconnect=True)
 
     def test_original_padded_pair_unchanged_but_compact_veto_still_stops_it(self):
         self.io.responses[VERSION_QUERY] = [b"CoolingSystem FW V2.0.0.4"]

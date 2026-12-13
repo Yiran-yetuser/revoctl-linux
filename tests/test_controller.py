@@ -59,7 +59,19 @@ class Session(unittest.TestCase):
         self.queries = [b"sw", bytes.fromhex("fe320000000000ef")]
 
     def connect(self):
-        self.c.connect(self.item.key)
+        self.c.connect(self.item.key, ack_idle_disconnect=True)
+
+    def test_link_acknowledgement_is_per_attempt_and_strict(self):
+        for value in (None, False, 1, "yes"):
+            with self.subTest(value=value), self.assertRaisesRegex(Refused, "水冷循环"):
+                self.c.connect(self.item.key, ack_idle_disconnect=value)
+        self.assertNotIn("Connect", self.io.actions)
+        self.connect()
+        self.c.disconnect()
+        with self.assertRaises(Refused):
+            self.c.connect(self.item.key)
+        self.assertEqual(self.io.actions.count("Connect"), 1)
+        self.assertEqual(self.io.writes, [])
 
     def test_no_connect_during_scan(self):
         self.assertEqual(len(self.items), 2)
@@ -95,7 +107,7 @@ class Session(unittest.TestCase):
 
     def test_only_scanned_selection(self):
         with self.assertRaises(Refused):
-            self.c.connect("anything")
+            self.c.connect("anything", ack_idle_disconnect=True)
         self.c.found.append(self.item)
         with self.assertRaises(Refused):
             self.connect()

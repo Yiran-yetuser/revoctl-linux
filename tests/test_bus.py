@@ -141,6 +141,8 @@ class PrivateBus(unittest.TestCase):
 
         def run(*args):
             env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address)
+            if args[0] != "scan":
+                args = (*args, "--ack-idle-disconnect")
             # Keep the CLI path and production timeouts; no injection into the client.
             result = subprocess.run(
                 ["./revoctl-linux", *args], cwd=Path(__file__).resolve().parents[1],
@@ -153,6 +155,19 @@ class PrivateBus(unittest.TestCase):
         self.assertRegex(key, r"^[0-9a-f]{10}$")
         self.assertEqual(actions, [{"Transport": "le", "Pattern": "CoolingSystem LCT"}, "start", "stop"])
         if compact_veto:
+            # Missing acknowledgement must fail before even scanning our bus.
+            before = actions.copy()
+            for args in (("inspect", key), ("status", key),
+                         ("fan", key, "80", "--confirm"), ("light", key, "off", "--confirm")):
+                denied = subprocess.run(
+                    ["./revoctl-linux", *args], cwd=Path(__file__).resolve().parents[1],
+                    env=dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address),
+                    text=True, capture_output=True, timeout=4)
+                self.assertEqual(denied.returncode, 1)
+                self.assertIn("--ack-idle-disconnect", denied.stderr)
+                self.assertIn("没有任务依赖外接水冷", denied.stderr)
+                self.assertEqual(actions, before)
+                self.assertEqual(received, [])
             result = run("status", key)
             self.assertIn("固件 2.0.0.4", result)
             self.assertIn("未确认正常（泵状态未知）", result)

@@ -4,7 +4,7 @@ import argparse
 import sys
 
 from . import __version__
-from .controller import Controller
+from .controller import Controller, LINK_WARNING
 from .protocol import FAN_LEVELS, MODES, Refused, fan_packet, light_packet
 
 
@@ -20,11 +20,14 @@ def parser():
     sub.add_parser("scan", help="扫描候选设备，不连接")
     for name, label in [
         ("inspect", "连接并检查 GATT 结构，不写入设备特征"),
-        ("status", "发送固件和流量查询；不改变输出"),
+        ("status", "查询固件和流量，不发送调节指令"),
         ("fan", "调整水冷风扇占空比，不调整泵"),
-        ("light", "调整水冷主灯，不改变风扇或水泵"),
+        ("light", "只发送水冷主灯的调节指令"),
     ]:
-        part = sub.add_parser(name, help=label, description=label, allow_abbrev=False)
+        part = sub.add_parser(name, help=label, description=label, allow_abbrev=False,
+                              epilog="命令结束、失败或意外掉线时，断开蓝牙可能让水冷停止。")
+        part.add_argument("--ack-idle-disconnect", action="store_true",
+                          help="实机每次连接前必须确认：" + LINK_WARNING)
         part.add_argument("id", help="scan 显示的本地设备编号")
         if name == "fan":
             part.add_argument("level", type=int, choices=FAN_LEVELS)
@@ -48,6 +51,10 @@ def controller(demo):
 def cli(args):
     command = args.command
     print("【模拟模式 · 不访问蓝牙】" if args.demo else "【真实设备 · BlueZ】", flush=True)
+    if not args.demo and command != "scan":
+        if args.ack_idle_disconnect is not True:
+            raise Refused(LINK_WARNING + " 如已确认，需为本次命令添加 --ack-idle-disconnect。")
+        print("注意：命令结束会断开蓝牙，即使只检查状态也可能中断水冷循环。", file=sys.stderr)
     if command == "fan":
         fan_packet(args.level)
     if command == "light":
@@ -61,7 +68,7 @@ def cli(args):
             for device in devices:
                 print(device.label)
             return
-        dev = session.connect(args.id)
+        dev = session.connect(args.id, ack_idle_disconnect=args.demo or args.ack_idle_disconnect)
         print(f"{dev.label}  ·  GATT 结构匹配，尚未核对固件")
         if command == "inspect":
             print("未订阅通知，未写入设备特征。")

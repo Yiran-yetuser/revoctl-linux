@@ -11,7 +11,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 
-from .controller import Status
+from .controller import LINK_WARNING, Status
 from .protocol import FAN_LEVELS, MODES, Refused
 
 COLORS = ("#62E5CC", "#4D9AFF", "#B892FF", "#FF8CA4", "#FFBC5F")
@@ -66,6 +66,8 @@ def icon(kind, color="#77E5CE"):
 class Panel:
     def __init__(self, app, make_controller, demo):
         self.make_controller = make_controller
+        self.demo = demo
+        self.connecting = False
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.session = None
         self.devices = ()
@@ -280,14 +282,18 @@ class Panel:
                 raise
 
         def deliver(future):
-            self.busy = False
+            had_link = self.connecting or self.device is not None
+            self.busy = self.connecting = False
             if self.closing:
                 return False
             try:
                 value = future.result()
             except Exception as error:
                 self.device, self.state = None, Status()
-                self.say(str(error) if isinstance(error, Refused) else "蓝牙操作失败，请重新扫描。", True)
+                message = str(error) if isinstance(error, Refused) else "蓝牙操作失败，请重新扫描。"
+                if had_link and not self.demo:
+                    message += " 断连可能中断水冷循环，请核对实物。"
+                self.say(message, True)
             else:
                 done(value)
             self.refresh()
@@ -312,22 +318,41 @@ class Panel:
                     release_sender_on_error=True)
 
     def on_link(self, *_):
+        if self.busy or self.dialog or self.closing:
+            return
         if self.device:
             def detached(_):
                 self.device, self.state = None, Status()
-                self.say("已断开。未发送停机或复位命令。")
-            self.submit(lambda link: link.disconnect(), detached, "正在断开…")
+                self.say("已断开。请确认水冷实际运行状态。" if not self.demo else "模拟设备已断开。")
+
+            def disconnect():
+                self.submit(lambda link: link.disconnect(), detached, "正在断开…")
+
+            if self.demo:
+                disconnect()
+            else:
+                self.ask("断开可能中断水冷循环", LINK_WARNING, "确认断开", disconnect)
         else:
             selection = self.picker.get_selected()
             if not 0 < selection <= len(self.devices):
                 return
-            key = self.devices[selection - 1].key
+            target = self.devices[selection - 1]
 
             def attached(item):
                 self.device = item
                 self.say("GATT 结构匹配。点击「读取状态」发送固件和流量查询。")
 
-            self.submit(lambda link: link.connect(key), attached, "正在连接并核对蓝牙服务…")
+            def connect():
+                self.connecting = True
+                self.submit(lambda link: link.connect(target.key, ack_idle_disconnect=True),
+                            attached, "正在连接并核对蓝牙服务…")
+
+            if self.demo:
+                connect()
+            else:
+                self.ask("连接前请确认散热条件",
+                         f"{target.label}\n{LINK_WARNING}\n即使只检查状态，退出或意外掉线也有此风险。",
+                         "确认空闲并连接", connect)
 
     def report(self, state, message):
         self.state = state
@@ -350,29 +375,34 @@ class Panel:
             self.submit(lambda link: link.monitor(), update, None)
         return not self.closing
 
-    def confirm(self, title, task):
-        if self.busy or self.dialog or not self.device:
-            return
-        self.dialog = Gtk.MessageDialog(
-            transient_for=self.window, modal=True, text=title,
-            secondary_text=f"{self.device.label}\n请确认这是你的水冷，已注水且稳定运行，电脑空闲。\n"
-                           "将重新核对固件和流量。结果需在实物上确认。",
-        )
+    def ask(self, title, details, action, accepted):
+        self.dialog = Gtk.MessageDialog(transient_for=self.window, modal=True,
+                                        text=title, secondary_text=details)
         self.dialog.add_button("取消", Gtk.ResponseType.CANCEL)
-        self.dialog.add_button("确认应用", Gtk.ResponseType.ACCEPT)
+        self.dialog.add_button(action, Gtk.ResponseType.ACCEPT)
         self.dialog.set_default_response(Gtk.ResponseType.CANCEL)
 
         def answer(dialog, response):
             dialog.destroy()
             self.dialog = None
             if response == Gtk.ResponseType.ACCEPT:
-                self.submit(task, lambda state: self.report(state, "请求已获 GATT 确认，请查看实际设备。"),
-                            "正在复核并发送请求…")
+                accepted()
             self.refresh()
 
         self.dialog.connect("response", answer)
         self.refresh()
         self.dialog.present()
+
+    def confirm(self, title, task):
+        if self.busy or self.dialog or not self.device:
+            return
+
+        def apply():
+            self.submit(task, lambda state: self.report(state, "请求已获 GATT 确认，请查看实际设备。"),
+                        "正在复核并发送请求…")
+
+        self.ask(title, f"{self.device.label}\n请确认这是你的水冷，已注水且稳定运行，电脑空闲。\n"
+                        "将重新核对固件和流量。结果需在实物上确认。", "确认应用", apply)
 
     def on_fan(self, *_):
         level = self.level()
@@ -387,20 +417,29 @@ class Panel:
                      lambda link: link.light(mode, color, confirmed=True))
 
     def close(self, *_):
-        if not self.closing:
-            self.closing = True
-            GLib.source_remove(self.timer)
-            self.say("正在释放本次蓝牙连接…")
-            self.refresh()
-
-            def finish():
-                if self.session:
-                    self.session.close()
-
-            self.worker.submit(finish).add_done_callback(
-                lambda _: GLib.idle_add(self.window.destroy))
-            self.worker.shutdown(wait=False)
+        if self.closing:
+            return True
+        if self.dialog:
+            self.dialog.present()
+        elif not self.demo and (self.device or self.connecting):
+            self.ask("退出会断开蓝牙，可能中断水冷循环", LINK_WARNING, "断开并退出", self.shutdown)
+        else:
+            self.shutdown()
         return True
+
+    def shutdown(self):
+        self.closing = True
+        GLib.source_remove(self.timer)
+        self.say("正在释放本次蓝牙连接…")
+        self.refresh()
+
+        def finish():
+            if self.session:
+                self.session.close()
+
+        self.worker.submit(finish).add_done_callback(
+            lambda _: GLib.idle_add(self.window.destroy))
+        self.worker.shutdown(wait=False)
 
 
 def run(factory, demo):

@@ -10,6 +10,9 @@ from .protocol import (
 )
 
 
+LINK_WARNING = "请确认电脑空闲、没有任务依赖外接水冷，并知悉蓝牙断开可能中断水冷循环。"
+
+
 @dataclass(frozen=True)
 class Status:
     version: str | None = None
@@ -66,7 +69,10 @@ class Controller:
         self.found = items
         return tuple(items)
 
-    def connect(self, key):
+    def connect(self, key, *, ack_idle_disconnect=False):
+        # This acknowledgement is scoped to a single connection, never saved.
+        if ack_idle_disconnect is not True:
+            raise Refused(LINK_WARNING)
         if self.current:
             raise Refused("已有连接，请先断开。")
         matching = [item for item in self.found if item.key == key]

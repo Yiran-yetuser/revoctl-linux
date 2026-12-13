@@ -17,14 +17,21 @@ class PanelTests(unittest.TestCase):
         self.visit_panel(lambda: Controller(QueryFixture(), scan_seconds=0, reply_seconds=0),
                          early_push=True)
 
-    def visit_panel(self, factory, *, early_push):
+    def test_real_mode_link_guard_using_only_in_memory_transport(self):
+        from revoctl.controller import Controller
+        from revoctl.demo import Demo
+        self.visit_panel(lambda: Controller(Demo(), scan_seconds=0), early_push=False, guard=True)
+
+    def visit_panel(self, factory, *, early_push, guard=False):
         from revoctl.ui import Gio, GLib, Gtk, Panel
 
         app_id = "io.github.revoctl.TestVeto" if early_push else "io.github.revoctl.TestJourney"
+        if guard:
+            app_id = "io.github.revoctl.TestLinkGuard"
         app = Gtk.Application(application_id=app_id,
                               flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.assertTrue(app.register(None))
-        panel = Panel(app, factory, True)
+        panel = Panel(app, factory, not guard)
         panel.window.present()
 
         def settle(predicate=lambda: True):
@@ -48,6 +55,44 @@ class PanelTests(unittest.TestCase):
             self.assertFalse(panel.link.get_sensitive())
             panel.picker.set_selected(2)
             click(panel.link)
+            if guard:
+                io = panel.session.io
+
+                def answer(accept=False):
+                    question = panel.dialog
+                    self.assertIsNotNone(question)
+                    self.assertEqual(question.get_default_widget(),
+                                     question.get_widget_for_response(Gtk.ResponseType.CANCEL))
+                    self.assertIn("水冷循环", question.get_property("secondary-text"))
+                    question.response(Gtk.ResponseType.ACCEPT if accept else Gtk.ResponseType.CANCEL)
+                    settle()
+
+                answer()
+                self.assertNotIn("Connect", io.actions)
+                click(panel.link)
+                answer(True)
+                self.assertEqual(io.actions.count("Connect"), 1)
+                click(panel.link)
+                answer()
+                panel.window.close()
+                answer()
+                self.assertNotIn("Disconnect", io.actions)
+                self.assertIsNotNone(panel.device)
+                click(panel.link)
+                answer(True)
+                self.assertEqual(io.actions.count("Disconnect"), 1)
+                click(panel.link)
+                self.assertEqual(io.actions.count("Connect"), 1)
+                # Close before the worker has delivered its second Connect result.
+                panel.dialog.response(Gtk.ResponseType.ACCEPT)
+                self.assertTrue(panel.connecting)
+                panel.window.close()
+                answer(True)
+                settle(lambda: not panel.window.get_visible())
+                self.assertEqual(io.actions.count("Disconnect"), 2)
+                self.assertEqual(io.writes, [])
+                return
+            self.assertIsNone(panel.dialog)
             self.assertEqual(panel.session.io.writes, [])
             self.assertFalse(panel.light_apply.get_sensitive())
             click(panel.read)
@@ -93,5 +138,6 @@ class PanelTests(unittest.TestCase):
             self.assertFalse(panel.read.get_sensitive())
             self.assertEqual(panel.session.io.actions[-2:], ["StopNotify", "Disconnect"])
         finally:
-            panel.close()
+            if not panel.closing:
+                panel.shutdown()
             settle(lambda: not panel.window.get_visible())
