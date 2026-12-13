@@ -6,17 +6,37 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 import unittest
 
 
 @unittest.skipUnless(os.environ.get("REVOCTL_BUS_TEST") == "1", "opt in with REVOCTL_BUS_TEST=1")
 class PrivateBus(unittest.TestCase):
-    def test_real_gio_transport(self):
+    def make_bus(self):
         if not shutil.which("dbus-daemon") or not importlib.util.find_spec("dbus"):
             self.skipTest("requires dbus-daemon and python3-dbus")
         import dbus
         import dbus.service
         from dbus.mainloop.glib import DBusGMainLoop
+
+        # Spawn a bus ourselves rather than trusting a caller-provided bus address.
+        daemon = subprocess.Popen(
+            ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(daemon.stdout.close)
+        self.addCleanup(daemon.wait, timeout=4)
+        self.addCleanup(daemon.terminate)
+        address = daemon.stdout.readline().strip()
+        self.assertTrue(address.startswith("unix:"))
+        private = dbus.bus.BusConnection(address, mainloop=DBusGMainLoop())
+        self.addCleanup(private.close)
+        owner = dbus.service.BusName("org.bluez", bus=private, do_not_queue=True)
+        return address, private, owner
+
+    def test_real_gio_transport(self):
+        address, private, owner = self.make_bus()
+        import dbus
+        import dbus.service
         from gi.repository import GLib
         from revoctl.protocol import ADAPTER, CHAR, DEVICE, SERVICE
         from revoctl.bluez import MANAGER, PROPERTIES
@@ -97,18 +117,6 @@ class PrivateBus(unittest.TestCase):
                 if answer:
                     receiver.PropertiesChanged(CHAR, {"Value": dbus.ByteArray(answer)}, [])
 
-        # Spawn a bus ourselves rather than trusting a caller-provided bus address.
-        daemon = subprocess.Popen(
-            ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
-            stdout=subprocess.PIPE, text=True)
-        self.addCleanup(daemon.stdout.close)
-        self.addCleanup(daemon.wait, timeout=4)
-        self.addCleanup(daemon.terminate)
-        address = daemon.stdout.readline().strip()
-        self.assertTrue(address.startswith("unix:"))
-        private = dbus.bus.BusConnection(address, mainloop=DBusGMainLoop())
-        self.addCleanup(private.close)
-        owner = dbus.service.BusName("org.bluez", bus=private, do_not_queue=True)
         receiver = Notifications(owner, rx)
         exports = [Manager(owner, "/"), Adapter(owner, adapter), Device(owner, device),
                    Commands(owner, tx), receiver]
@@ -144,3 +152,85 @@ class PrivateBus(unittest.TestCase):
         self.assertEqual(received, [(frame, {"type": "request"}) for frame in expected])
         self.assertFalse(state[device][DEVICE]["Connected"])
         self.assertFalse(state[rx][CHAR]["Notifying"])
+
+    @unittest.skipUnless(os.getenv("REVOCTL_UI_TEST") == "1", "requires an isolated display")
+    def test_desktop_discovery_cleanup(self):
+        """A missing start reply or a refused stop must not leave our sender active."""
+        address, private, owner = self.make_bus()
+        import dbus
+        import dbus.service
+        from unittest.mock import patch
+        from revoctl.bluez import BlueZ, MANAGER
+        from revoctl.controller import Controller
+        from revoctl.protocol import ADAPTER
+        from revoctl.ui import Gio, GLib, Gtk, Panel
+
+        adapter = "/org/bluez/hci0"
+        other = dbus.bus.BusConnection(address)
+        self.addCleanup(other.close)
+        peer = other.get_unique_name()
+        active = {peer}
+        starts, stops = [], []
+
+        def owner_changed(name, old, new):
+            if old and not new:
+                active.discard(name)
+
+        private.add_signal_receiver(
+            owner_changed, signal_name="NameOwnerChanged",
+            dbus_interface="org.freedesktop.DBus", bus_name="org.freedesktop.DBus")
+
+        class Manager(dbus.service.Object):
+            @dbus.service.method(MANAGER, out_signature="a{oa{sa{sv}}}")
+            def GetManagedObjects(self):
+                return {adapter: {ADAPTER: {"Powered": True, "Discovering": bool(active)}}}
+
+        class Adapter(dbus.service.Object):
+            @dbus.service.method(ADAPTER, in_signature="a{sv}")
+            def SetDiscoveryFilter(self, options):
+                pass
+
+            @dbus.service.method(ADAPTER, in_signature="", out_signature="",
+                                 sender_keyword="sender", async_callbacks=("reply", "error"))
+            def StartDiscovery(self, reply, error, sender=None):
+                starts.append(sender)
+                active.add(sender)
+                if len(starts) > 1:
+                    reply()  # First request is accepted, but its reply never arrives.
+
+            @dbus.service.method(ADAPTER, in_signature="", sender_keyword="sender")
+            def StopDiscovery(self, sender=None):
+                stops.append(sender)
+                if len(starts) == 2:
+                    raise dbus.DBusException("stop failed", name="org.bluez.Error.Failed")
+                active.remove(sender)
+
+        exports = [Manager(owner, "/"), Adapter(owner, adapter)]
+        self.assertEqual(len(exports), 2)
+        app = Gtk.Application(application_id="io.github.revoctl.ScanTest",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register(None))
+
+        def settle(condition):
+            deadline = time.monotonic() + 8
+            while not condition() and time.monotonic() < deadline:
+                GLib.MainContext.default().iteration(False)
+                time.sleep(0.003)
+            self.assertTrue(condition(), (starts, stops, active, panel.feedback.get_text()))
+
+        # Force the desktop's real Gio client onto this private fixture bus.
+        with patch.object(Gio, "dbus_address_get_for_bus_sync", return_value=address):
+            panel = Panel(app, lambda: Controller(BlueZ(), scan_seconds=0), False)
+            panel.window.present()
+            try:
+                for i, result in enumerate(("StartDiscovery", "StopDiscovery", "未找到"), 1):
+                    panel.scan.emit("clicked")
+                    settle(lambda: not panel.busy and active == {peer})
+                    self.assertIn(result, panel.feedback.get_text())
+                    self.assertEqual(len(starts), i)
+                self.assertEqual(len(set(starts)), 3)
+                self.assertEqual(stops, starts[1:])
+                self.assertNotIn(peer, stops)
+            finally:
+                panel.close()
+                settle(lambda: not panel.window.get_visible())

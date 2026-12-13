@@ -257,7 +257,7 @@ class Panel:
         if warning:
             self.feedback.add_css_class("warning")
 
-    def submit(self, task, done, progress):
+    def submit(self, task, done, progress, *, release_sender_on_error=False):
         if self.busy or self.closing:
             return
         self.busy = True
@@ -271,7 +271,13 @@ class Panel:
             try:
                 return task(self.session)
             except Exception:
-                self.session.disconnect()
+                if release_sender_on_error:
+                    # A timed-out start or failed stop can leave our discovery
+                    # registered. Retire this private sender, not the adapter.
+                    failed, self.session = self.session, None
+                    failed.close()
+                else:
+                    self.session.disconnect()
                 raise
 
         def deliver(future):
@@ -303,7 +309,8 @@ class Panel:
             self.say("请核对水冷型号和本地编号，再选择连接。" if devices
                      else "未找到兼容水冷。请检查供电、蓝牙广播和其他控制程序。", not devices)
 
-        self.submit(lambda link: link.scan(), scanned, "正在扫描兼容水冷…")
+        self.submit(lambda link: link.scan(), scanned, "正在扫描兼容水冷…",
+                    release_sender_on_error=True)
 
     def on_link(self, *_):
         if self.device:
