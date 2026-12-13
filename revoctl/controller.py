@@ -1,11 +1,11 @@
 """Discovery, explicit session ownership and fail-closed controls."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 
 from .protocol import (
-    ADAPTER, CHAR, DEVICE, METER_QUERY, VERSION_QUERY, Refused, candidates,
+    ADAPTER, CHAR, DEVICE, METER_QUERY, MK2_COMPACT_FIRMWARE, VERSION_QUERY, Refused, candidates,
     check_identity, endpoints, fan_packet, firmware_version, flow_ok, light_packet,
 )
 
@@ -14,10 +14,19 @@ from .protocol import (
 class Status:
     version: str | None = None
     flow: bool | None = None
+    meter_confirmed: bool = False
 
     @property
     def flow_text(self):
-        return {True: "正常", False: "异常", None: "未知"}[self.flow]
+        if self.flow is False:
+            return "未确认正常（泵状态未知）"
+        if self.flow is True:
+            return "正常" if self.meter_confirmed else "仅收到正常推送"
+        return "未知"
+
+    @property
+    def controls_ready(self):
+        return bool(self.version and self.flow is True and self.meter_confirmed)
 
 
 class Controller:
@@ -32,7 +41,8 @@ class Controller:
         self.ports = None
         self.status = Status()
         self._notifying = False
-        self._meter_confirmed = False
+        self._bad_frame = False
+        self._meter_size = None
         self._invalid = False
         self._inbox = deque()
         self._generation = 0
@@ -67,6 +77,8 @@ class Controller:
             raise Refused("设备已有蓝牙连接。为避免争用，请先退出其他控制程序。")
         self.io.action(item.path, DEVICE, "Connect")
         self.current = item
+        self._bad_frame = False
+        self._meter_size = None
         self._invalid = False
         try:
             until = time.monotonic() + 8
@@ -109,18 +121,48 @@ class Controller:
     def _check(self):
         if not self.current or not self.ports:
             raise Refused("请先选择并连接水冷。")
+        if self._bad_frame:
+            raise Refused("响应格式不匹配，已锁定本次连接。")
         self.io.poll(0)
         state = self.io.objects()
         if (self._invalid or endpoints(state, self.current) != self.ports
                 or bool(state[self.ports.rx][CHAR].get("Notifying")) != self._notifying):
             raise Refused("蓝牙链路或特征已变化，请断开后重新扫描。")
 
+    def _bind_meter_size(self, size):
+        # A push can precede the firmware. Require every positive frame on
+        # this link to agree with its exact firmware dialect, in either order.
+        if self.status.flow is False:
+            return
+        if self._meter_size not in (None, size):
+            self._bad_frame = True
+            self.status = Status(self.status.version)
+            raise Refused("固件与流量报文格式不匹配，已锁定控制。")
+        self._meter_size = size
+
+    def _record_flow(self, data, *, solicited=False):
+        try:
+            normal = flow_ok(data, model=self.current.name)
+        except Refused:
+            self._bad_frame = True
+            self.status = Status(self.status.version, False if self.status.flow is False else None)
+            raise
+        # A non-normal reading is a veto for this link, not evidence of a
+        # broken pump. Later good pushes/replies must not erase the veto.
+        normal = normal and self.status.flow is not False
+        if normal:
+            self._bind_meter_size(len(data))
+        confirmed = normal and (solicited or self.status.meter_confirmed)
+        self.status = Status(self.status.version, normal, confirmed)
+
     def _drain(self):
         while self._inbox:
             data = self._inbox.popleft()
             if data[:2] == b"\xfe\x31":
-                self.status = Status(self.status.version, flow_ok(data))
+                self._record_flow(data)
             else:
+                self._bad_frame = True
+                self.status = Status(self.status.version, False if self.status.flow is False else None)
                 raise Refused("收到非预期的设备响应，请断开后再试。")
 
     def monitor(self):
@@ -132,6 +174,8 @@ class Controller:
     def _request(self, query):
         self._check()
         self._drain()
+        if query == METER_QUERY and self.status.flow is False:
+            return None
         self.io.write(self.ports.tx, query)
         end = time.monotonic() + self.reply_seconds
         while True:
@@ -141,42 +185,48 @@ class Controller:
             while self._inbox:
                 data = self._inbox.popleft()
                 if data[:2] == b"\xfe\x31":
-                    self.status = Status(self.status.version, flow_ok(data))
-                    if self.status.flow is False:
-                        raise Refused("设备报告流量异常，请先检查水路。")
+                    self._record_flow(data)
                 else:
                     return data
             if time.monotonic() >= end:
                 return None
 
     def query(self):
-        """Explicit queries write two documented requests, never set output levels."""
-        self._meter_confirmed = False
-        self.status = Status()
+        """Query identity, then the meter unless an earlier push vetoed it."""
         self._check()
+        if self.status.flow is False:
+            return self.monitor()
+        self.status = Status()
         self._watch()
         reply = self._request(VERSION_QUERY)
         if reply is None:
+            if self.status.flow is False:
+                return self.monitor()
             raise Refused("固件查询超时，未确认型号，已锁定控制。")
-        version = firmware_version(self.current.name, reply)
-        self.status = Status(version)
+        try:
+            version = firmware_version(self.current.name, reply)
+        except Refused:
+            self._bad_frame = True
+            if self.status.flow is False:
+                raise Refused("流量未确认正常（泵状态未知），固件未核验，已锁定控制。") from None
+            raise
+        # Preserve interleaved notifications while awaiting the firmware.
+        self.status = replace(self.status, version=version)
+        self._bind_meter_size(5 if reply == MK2_COMPACT_FIRMWARE else 8)
         reply = self._request(METER_QUERY)
         if reply is not None:
             if reply[:2] != b"\xfe\x32":
+                self._bad_frame = True
                 raise Refused("流量计响应类型不匹配，已锁定控制。")
-            self.status = Status(version, flow_ok(reply))
-            self._meter_confirmed = self.status.flow is True
-        # An unsolicited normal notification alone cannot authorize a fan change.
+            self._record_flow(reply, solicited=True)
         return self.monitor()
 
-    def _apply(self, packet, *, require_flow, confirmed):
+    def _apply(self, packet, *, confirmed):
         if confirmed is not True:
             raise Refused("没有明确确认，不会调整设备。")
         status = self.query()
-        if status.flow is False or (require_flow and
-                                    (not self._meter_confirmed or status.flow is not True)):
-            raise Refused("流量未确认正常，不调整风扇；请先检查水路和设备状态。"
-                          if require_flow else "设备报告流量异常，请先检查水路。")
+        if not status.controls_ready:
+            raise Refused(f"流量计：{status.flow_text}。未获得正常查询应答，已锁定控制。")
         # No retries: even a timeout after WriteValue can mean it took effect.
         try:
             self.io.write(self.ports.tx, packet)
@@ -185,10 +235,10 @@ class Controller:
         return status
 
     def fan(self, level, *, confirmed=False):
-        return self._apply(fan_packet(level), require_flow=True, confirmed=confirmed)
+        return self._apply(fan_packet(level), confirmed=confirmed)
 
     def light(self, mode, color=None, *, confirmed=False):
-        return self._apply(light_packet(mode, color), require_flow=False, confirmed=confirmed)
+        return self._apply(light_packet(mode, color), confirmed=confirmed)
 
     def disconnect(self):
         current, ports = self.current, self.ports

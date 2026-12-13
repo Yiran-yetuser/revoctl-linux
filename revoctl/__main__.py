@@ -74,7 +74,9 @@ def cli(args):
         else:
             state = session.light(args.mode, args.color, confirmed=args.confirm)
             print("主灯请求已获 GATT 确认，实际效果请看设备。")
-        print(f"固件 {state.version}  ·  查询时流量计 {state.flow_text}")
+        print(f"固件 {state.version or '未核验'}  ·  查询时流量计 {state.flow_text}")
+        if not state.controls_ready:
+            print("未获得正常流量查询应答，风扇和主灯控制已锁定。")
     finally:
         session.close()
 

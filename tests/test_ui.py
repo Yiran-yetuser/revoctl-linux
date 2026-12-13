@@ -9,12 +9,21 @@ import unittest
 class PanelTests(unittest.TestCase):
     def test_user_journey(self):
         from revoctl.__main__ import controller
+        self.visit_panel(lambda: controller(True), early_push=False)
+
+    def test_early_veto_keeps_both_apply_buttons_disabled(self):
+        from revoctl.controller import Controller
+        from tests.test_compact import QueryFixture
+        self.visit_panel(lambda: Controller(QueryFixture(), scan_seconds=0, reply_seconds=0),
+                         early_push=True)
+
+    def visit_panel(self, factory, *, early_push):
         from revoctl.ui import Gio, GLib, Gtk, Panel
 
         app = Gtk.Application(application_id="io.github.revoctl.Test",
                               flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.assertTrue(app.register(None))
-        panel = Panel(app, lambda: controller(True), True)
+        panel = Panel(app, factory, True)
         panel.window.present()
 
         def settle(predicate=lambda: True):
@@ -42,6 +51,14 @@ class PanelTests(unittest.TestCase):
             self.assertFalse(panel.light_apply.get_sensitive())
             click(panel.read)
             self.assertEqual(panel.state.version, "2.0.0.4")
+            if early_push:
+                self.assertIs(panel.state.flow, False)
+                self.assertIn("泵状态未知", panel.feedback.get_text())
+                self.assertFalse(panel.fan_apply.get_sensitive())
+                self.assertFalse(panel.light_apply.get_sensitive())
+                self.assertEqual(panel.session.io.writes, [b"sw"])
+                click(panel.link)
+                return
             self.assertTrue(panel.state.flow)
             self.assertTrue(panel.fan_apply.get_sensitive())
             if os.getenv("REVOCTL_VISUAL_TEST") == "1":

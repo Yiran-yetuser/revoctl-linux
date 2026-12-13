@@ -18,6 +18,7 @@ VERSIONS = {
     "CoolingSystem LCT21001": ("1.0.1.7",),
     "CoolingSystem LCT22002": ("2.0.0.4",),
 }
+MK2_COMPACT_FIRMWARE = b"MCU F/W Version: 2.0.0.4"
 VERSION_QUERY = b"sw"
 METER_QUERY = bytes.fromhex("fe 32 00 00 00 00 00 ef")
 FAN_LEVELS = (60, 80, 100)
@@ -103,13 +104,21 @@ def endpoints(objects, cooler):
 
 
 def firmware_version(name, payload):
+    # The Mk2 capture uses a different prefix; do not accept arbitrary versions.
+    if name == "CoolingSystem LCT22002" and payload == MK2_COMPACT_FIRMWARE:
+        return "2.0.0.4"
     for version in VERSIONS.get(name, ()):
         if payload == f"CoolingSystem FW V{version}".encode("ascii"):
             return version
     raise Refused("固件响应不在该型号的允许列表内，已锁定控制。")
 
 
-def flow_ok(payload):
+def flow_ok(payload, *, model=None):
+    """Parse only the original padded format or exact Mk2 compact captures."""
+    if (model == "CoolingSystem LCT22002" and len(payload) == 5
+            and payload[:3] in (b"\xfe\x31\x05", b"\xfe\x32\x05")
+            and payload[3] in (1, 2) and payload[4] == 0xEF):
+        return payload[3] == 2
     if (len(payload) != 8 or payload[0] != 0xFE or payload[1] not in (0x31, 0x32)
             or payload[4:] != b"\x00\x00\x00\xef"):
         raise Refused("流量计数据不符合预期，已锁定控制。")

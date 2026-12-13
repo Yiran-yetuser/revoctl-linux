@@ -169,19 +169,21 @@ class Session(unittest.TestCase):
         with self.assertRaises(Refused):
             self.c.fan(80, confirmed=True)
         self.assertEqual(self.io.writes, self.queries)
-        status = self.c.light("off", confirmed=True)
-        self.assertIsNone(status.flow)
-        self.assertEqual(self.io.writes[-1].hex(), "fe1e0000000000ef")
+        with self.assertRaises(Refused):
+            self.c.light("off", confirmed=True)
+        self.assertIsNone(self.c.status.flow)
+        self.assertEqual(self.io.writes, self.queries * 2)
 
     def test_meter_alarm_or_malformed_locks_controls(self):
-        self.connect()
         for frame in ("fe320003000000ef", "fe320002", "1234"):
+            self.connect()
             self.io.meter = bytes.fromhex(frame)
             with self.assertRaises(Refused):
                 self.c.light("off", confirmed=True)
             with self.assertRaises(Refused):
                 self.c.fan(60, confirmed=True)
-        self.assertEqual(self.io.writes, self.queries * 6)
+            self.c.disconnect()
+        self.assertEqual(self.io.writes, self.queries * 3)
 
     def test_single_change_rechecks_and_disconnect_never_switches_off(self):
         self.connect()

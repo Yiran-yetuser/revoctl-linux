@@ -222,7 +222,7 @@ class Panel:
         self.metrics[0].set_text("已连接" if connected else "未连接")
         self.metrics[1].set_text(self.state.version or "未读取")
         self.metrics[2].set_text(self.state.flow_text)
-        for value, good in zip(self.metrics, (connected, bool(self.state.version), self.state.flow is True)):
+        for value, good in zip(self.metrics, (connected, bool(self.state.version), self.state.controls_ready)):
             value.remove_css_class("good")
             value.remove_css_class("warning")
             if good:
@@ -246,10 +246,9 @@ class Panel:
                 self.light_header.remove(self.swatch_icon)
                 self.swatch_icon = icon("led", target)
                 self.light_header.prepend(self.swatch_icon)
-        unlocked = free and connected and bool(self.state.version)
-        self.fan_apply.set_sensitive(unlocked and self.state.flow is True and level is not None)
-        self.light_apply.set_sensitive(unlocked and self.state.flow is not False
-                                       and mode is not None and (mode == "off" or valid))
+        unlocked = free and connected and self.state.controls_ready
+        self.fan_apply.set_sensitive(unlocked and level is not None)
+        self.light_apply.set_sensitive(unlocked and mode is not None and (mode == "off" or valid))
 
     def say(self, text, warning=False):
         self.feedback.set_text(text)
@@ -333,9 +332,9 @@ class Panel:
     def report(self, state, message):
         self.state = state
         if state.flow is False:
-            self.say("设备报告流量异常，已锁定控制。请检查水路。", True)
-        elif state.flow is None:
-            self.say(message + " 未收到流量数据，风扇控制已锁定。", True)
+            self.say("流量未确认正常，泵状态未知。已锁定本次连接的风扇和主灯控制。", True)
+        elif not state.controls_ready:
+            self.say("没有收到有效的正常流量查询应答，风扇和主灯控制已锁定。", True)
         else:
             self.say(message)
 

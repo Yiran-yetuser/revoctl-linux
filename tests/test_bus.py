@@ -34,6 +34,12 @@ class PrivateBus(unittest.TestCase):
         return address, private, owner
 
     def test_real_gio_transport(self):
+        self.run_transport(compact_veto=False)
+
+    def test_status_with_early_mk2_notification(self):
+        self.run_transport(compact_veto=True)
+
+    def run_transport(self, *, compact_veto):
         address, private, owner = self.make_bus()
         import dbus
         import dbus.service
@@ -110,6 +116,12 @@ class PrivateBus(unittest.TestCase):
                 received.append((packet, dict(options)))
                 if options.get("type") != "request" or not state[rx][CHAR]["Notifying"]:
                     raise dbus.DBusException("bad request")
+                if compact_veto:
+                    if packet != b"sw":
+                        raise dbus.DBusException("unexpected write in identity-only scenario")
+                    for value in (bytes.fromhex("fe310501ef"), b"MCU F/W Version: 2.0.0.4"):
+                        receiver.PropertiesChanged(CHAR, {"Value": dbus.ByteArray(value)}, [])
+                    return
                 answer = {
                     b"sw": b"CoolingSystem FW V2.0.0.4",
                     bytes.fromhex("fe320000000000ef"): bytes.fromhex("fe320002000000ef"),
@@ -140,6 +152,14 @@ class PrivateBus(unittest.TestCase):
         key = run("scan").split()[-1]
         self.assertRegex(key, r"^[0-9a-f]{10}$")
         self.assertEqual(actions, [{"Transport": "le", "Pattern": "CoolingSystem LCT"}, "start", "stop"])
+        if compact_veto:
+            result = run("status", key)
+            self.assertIn("固件 2.0.0.4", result)
+            self.assertIn("未确认正常（泵状态未知）", result)
+            self.assertIn("已锁定", result)
+            self.assertEqual(received, [(b"sw", {"type": "request"})])
+            self.assertEqual(actions[-4:], ["connect", "notify", "unsubscribe", "disconnect"])
+            return
         self.assertIn("未写入", run("inspect", key))
         self.assertEqual(received, [])
         self.assertIn("正常", run("status", key))
