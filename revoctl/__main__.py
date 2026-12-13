@@ -69,7 +69,10 @@ def cli(args):
                 print(device.label)
             return
         dev = session.connect(args.id, ack_idle_disconnect=args.demo or args.ack_idle_disconnect)
-        print(f"{dev.label}  ·  GATT 结构匹配，尚未核对固件")
+        if args.demo:
+            print(f"{dev.label}  ·  模拟 GATT 结构匹配，尚未核对固件")
+        else:
+            print(f"{dev.label}  ·  蓝牙通信已建立，GATT 结构匹配。泵运行未确认。")
         if command == "inspect":
             print("未订阅通知，未写入设备特征。")
             return
@@ -85,9 +88,12 @@ def cli(args):
         if not state.controls_ready:
             print("未获得正常流量查询应答，风扇和主灯控制已锁定。")
     finally:
+        had_link = session.current is not None
         warning = session.close()
         if warning:
             print(f"提示：{warning}", file=sys.stderr)
+        elif had_link and not args.demo:
+            print("本次蓝牙会话已结束。命令行不保持连接，也未发送启动水泵的指令。")
 
 
 def main(argv=None):

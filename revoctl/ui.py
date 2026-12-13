@@ -131,6 +131,8 @@ class Panel:
             self.metrics.append(value)
             metrics.append(area)
         device_card.append(metrics)
+        if not demo:
+            device_card.append(label("蓝牙通信和流量计状态不代表泵已启动。本程序不发送开泵指令。", "caption"))
         root.append(device_card)
 
         settings = box(True, 16)
@@ -221,7 +223,8 @@ class Panel:
         self.link.set_label("断开" if connected else "连接")
         self.link.set_sensitive(free and (connected or 0 < self.picker.get_selected() <= len(self.devices)))
         self.read.set_sensitive(free and connected)
-        self.metrics[0].set_text("已连接" if connected else "未连接")
+        linked = "已连接" if self.demo else "通信已建立"
+        self.metrics[0].set_text(linked if connected else "未连接")
         self.metrics[1].set_text(self.state.version or "未读取")
         self.metrics[2].set_text(self.state.flow_text)
         for value, good in zip(self.metrics, (connected, bool(self.state.version), self.state.controls_ready)):
@@ -349,7 +352,10 @@ class Panel:
 
             def attached(item):
                 self.device = item
-                self.say("GATT 结构匹配。点击「读取状态」发送固件和流量查询。")
+                if self.demo:
+                    self.say("模拟 GATT 结构匹配。点击「读取状态」查询模拟固件和流量。")
+                else:
+                    self.say("蓝牙通信已建立，泵运行未确认。点击「读取状态」查询固件和流量。")
 
             def connect():
                 self.connecting = True
