@@ -1,0 +1,55 @@
+window.revo {
+  background: #101821;
+  color: #edf5fc;
+  font-family: "Noto Sans CJK SC", "Sans";
+  font-size: 14px;
+}
+.revo .heading { font-size: 25px; font-weight: 800; letter-spacing: 1px; }
+.revo .brand { font-size: 11px; font-weight: 700; color: #75e0cf; letter-spacing: 2px; }
+.revo .caption { color: #a3b8ca; font-size: 13px; }
+.revo .badge { background: #203843; color: #8de9df; padding: 7px 13px; border-radius: 24px; }
+.revo .simulation { background: #453822; color: #f6d997; }
+.revo .card {
+  background: #192531;
+  border: 1px solid #2a3d4c;
+  border-radius: 18px;
+  padding: 18px;
+}
+.revo .feature { font-size: 19px; font-weight: 700; }
+.revo .metric { font-size: 16px; font-weight: 650; }
+.revo .good { color: #77e9c9; }
+.revo .warning { color: #ffc477; }
+.revo .divider { background: #374959; min-width: 1px; }
+.revo .readout { font-size: 25px; font-weight: 800; color: #8aebda; }
+.revo button, .revo entry {
+  border: 1px solid #374c5e;
+  background: #233443;
+  box-shadow: none;
+  border-radius: 10px;
+  padding: 7px 13px;
+  min-height: 24px;
+  color: #eaf5ff;
+  text-shadow: none;
+}
+.revo button:hover { background: #31485d; }
+.revo button:checked { color: #8cefd8; border-color: #57bcac; background: #1a423f; }
+.revo button.primary { color: #0d2e30; background: #79e5ce; font-weight: 700; border: none; }
+.revo button.primary:hover { background: #a1f3e0; }
+.revo button:disabled, .revo button.primary:disabled {
+  color: #92aaba;
+  background: #253543;
+  border-color: #263846;
+}
+.revo button:focus-visible, .revo entry:focus-within { outline: 2px solid #85a6ff; }
+.revo .swatch {
+  min-height: 21px;
+  min-width: 21px;
+  padding: 0;
+  border-radius: 20px;
+  border: 2px solid #344e60;
+}
+.revo .swatch:hover { border-color: white; }
+.revo entry { font-family: monospace; letter-spacing: 1px; }
+.revo .feedback { font-size: 14px; color: #cfe4ec; }
+.revo .feedback.warning { color: #ffc477; }
+.revo dropdown popover contents { background-color: #263a49; color: #eaf5ff; }
