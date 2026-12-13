@@ -22,7 +22,7 @@ def parser():
         ("inspect", "连接并检查 GATT 结构，不写入设备特征"),
         ("status", "查询固件和流量，不发送调节指令"),
         ("fan", "调整水冷风扇占空比，不调整泵"),
-        ("light", "只发送水冷主灯的调节指令"),
+        ("light", "调整主灯。紧凑版 Mk2 将先清除当前灯效，中断时可能只完成部分步骤"),
     ]:
         part = sub.add_parser(name, help=label, description=label, allow_abbrev=False,
                               epilog="命令结束、失败或意外掉线时，断开蓝牙可能让水冷停止。")

@@ -6,7 +6,7 @@ import time
 
 from .protocol import (
     ADAPTER, CHAR, DEVICE, METER_QUERY, MK2_COMPACT_FIRMWARE, VERSION_QUERY, Refused, candidates,
-    check_identity, endpoints, fan_packet, firmware_version, flow_ok, light_packet,
+    check_identity, endpoints, fan_packet, firmware_version, flow_ok, light_packet, mk2_light_sequence,
 )
 
 
@@ -18,6 +18,7 @@ class Status:
     version: str | None = None
     flow: bool | None = None
     meter_confirmed: bool = False
+    compact_mk2: bool = False
 
     @property
     def flow_text(self):
@@ -46,6 +47,7 @@ class Controller:
         self._notifying = False
         self._bad_frame = False
         self._meter_size = None
+        self._light_error = None
         self._invalid = False
         self._inbox = deque()
         self._generation = 0
@@ -85,6 +87,7 @@ class Controller:
         self.current = item
         self._bad_frame = False
         self._meter_size = None
+        self._light_error = None
         self._invalid = False
         try:
             until = time.monotonic() + 8
@@ -127,6 +130,8 @@ class Controller:
     def _check(self):
         if not self.current or not self.ports:
             raise Refused("请先选择并连接水冷。")
+        if self._light_error:
+            raise Refused(self._light_error)
         if self._bad_frame:
             raise Refused("响应格式不匹配，已锁定本次连接。")
         self.io.poll(0)
@@ -159,7 +164,7 @@ class Controller:
         if normal:
             self._bind_meter_size(len(data))
         confirmed = normal and (solicited or self.status.meter_confirmed)
-        self.status = Status(self.status.version, normal, confirmed)
+        self.status = replace(self.status, flow=normal, meter_confirmed=confirmed)
 
     def _drain(self):
         while self._inbox:
@@ -217,8 +222,8 @@ class Controller:
                 raise Refused("流量未确认正常（泵状态未知），固件未核验，已锁定控制。") from None
             raise
         # Preserve interleaved notifications while awaiting the firmware.
-        self.status = replace(self.status, version=version)
-        self._bind_meter_size(5 if reply == MK2_COMPACT_FIRMWARE else 8)
+        self.status = replace(self.status, version=version, compact_mk2=reply == MK2_COMPACT_FIRMWARE)
+        self._bind_meter_size(5 if self.status.compact_mk2 else 8)
         reply = self._request(METER_QUERY)
         if reply is not None:
             if reply[:2] != b"\xfe\x32":
@@ -227,24 +232,48 @@ class Controller:
             self._record_flow(reply, solicited=True)
         return self.monitor()
 
-    def _apply(self, packet, *, confirmed):
+    def _authorize(self, confirmed):
         if confirmed is not True:
             raise Refused("没有明确确认，不会调整设备。")
         status = self.query()
         if not status.controls_ready:
             raise Refused(f"流量计：{status.flow_text}。未获得正常查询应答，已锁定控制。")
-        # No retries: even a timeout after WriteValue can mean it took effect.
-        try:
-            self.io.write(self.ports.tx, packet)
-        except Refused:
-            raise Refused("控制请求未获确认，结果未知。请核对实物，不要连续重试。") from None
         return status
 
+    def _send_steps(self, steps):
+        # One explicitly confirmed operation; no rollback, retry or delayed replay.
+        deadline = time.monotonic() + 3
+        for index, packet in enumerate(steps):
+            try:
+                if index:
+                    status = self.monitor()  # Same peer, same ports, drain pending vetoes.
+                    if not status.controls_ready:
+                        raise Refused(f"流量计：{status.flow_text}。")
+                    if time.monotonic() >= deadline:
+                        raise Refused("本次流量核验已过期。")
+                self.io.write(self.ports.tx, packet)
+            except Refused as error:
+                if len(steps) == 1:
+                    raise Refused("控制请求未获确认，结果未知。请核对实物，不要连续重试。") from None
+                self.status = replace(self.status, meter_confirmed=False)
+                self._light_error = (
+                    f"主灯仅获 {index}/{len(steps)} 个 GATT 确认，可能部分生效，结果未知。"
+                    f"{error} 已锁定本次连接，请核对实物。")
+                raise Refused(self._light_error) from None
+        return self.status
+
     def fan(self, level, *, confirmed=False):
-        return self._apply(fan_packet(level), confirmed=confirmed)
+        packet = fan_packet(level)
+        self._authorize(confirmed)
+        return self._send_steps((packet,))
 
     def light(self, mode, color=None, *, confirmed=False):
-        return self._apply(light_packet(mode, color), confirmed=confirmed)
+        base = light_packet(mode, color)
+        status = self._authorize(confirmed)
+        if (self.current.name == "CoolingSystem LCT22002" and status.version == "2.0.0.4"
+                and status.compact_mk2 and self._meter_size == 5):
+            return self._send_steps(mk2_light_sequence(mode, color))
+        return self._send_steps((base,))
 
     def disconnect(self):
         current, ports = self.current, self.ports

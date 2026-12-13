@@ -413,8 +413,10 @@ class Panel:
         mode = self.mode()
         color = None if mode == "off" else self.color.get_text()
         choice = LIGHT_NAMES[MODES.index(mode)]
-        self.confirm(f"主灯：{choice} {color or ''}？",
-                     lambda link: link.light(mode, color, confirmed=True))
+        title = f"主灯：{choice} {color or ''}？"
+        if self.state.compact_mk2:
+            title += "\n会先清除当前灯效，中断时可能只完成部分步骤。"
+        self.confirm(title, lambda link: link.light(mode, color, confirmed=True))
 
     def close(self, *_):
         if self.closing:

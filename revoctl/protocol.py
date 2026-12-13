@@ -137,3 +137,13 @@ def light_packet(mode, color=None):
     if mode not in MODES[:2] or not re.fullmatch(r"#[0-9a-fA-F]{6}", color or ""):
         raise Refused("常亮和呼吸需要 #RRGGBB 色值；关闭主灯请不要指定颜色。")
     return b"\xfe\x1e\x01" + bytes.fromhex(color[1:]) + bytes((int(mode == "breathe"), 0xEF))
+
+
+def mk2_light_sequence(mode, color=None):
+    """Compact Mk2: the effect masks the base on the same visible lamp."""
+    base = light_packet(mode, color)
+    clear = bytes.fromhex("fe 33 00 00 00 00 00 ef")
+    if mode == "breathe":
+        effect = b"\xfe\x33\x01" + base[3:6] + b"\x01\xef"
+        return clear, base, effect
+    return clear, base
